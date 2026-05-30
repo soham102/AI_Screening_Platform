@@ -660,25 +660,42 @@ const Dashboard = () => {
                     <h3 className="text-base font-semibold text-slate-900">Rejected Candidates</h3>
                     <Badge className="ml-auto bg-rose-600 hover:bg-rose-600">{rejectedList.length}</Badge>
                   </div>
-                  <div className="mt-4 max-h-[420px] space-y-3 overflow-y-auto pr-1">
+                  <div className="mt-4 max-h-[640px] space-y-3 overflow-y-auto pr-1">
                     {rejectedList.length === 0 ? (
                       <p className="p-6 text-center text-sm text-slate-500">No rejections yet.</p>
                     ) : (
                       rejectedList.map((a) => (
-                        <div key={a.id} className="rounded-lg border border-slate-200 bg-white p-3">
-                          <div className="flex items-start justify-between gap-2">
+                        <details
+                          key={a.id}
+                          className="group rounded-lg border border-slate-200 bg-white p-3 open:bg-slate-50"
+                        >
+                          <summary className="flex cursor-pointer list-none items-start justify-between gap-2">
                             <div>
                               <div className="text-sm font-medium text-slate-900">{a.name}</div>
                               <div className="text-xs text-slate-500">{a.email}</div>
                             </div>
-                            <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${scoreColor(a.match_score)}`}>
-                              {a.match_score ?? '—'}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${scoreColor(
+                                  a.match_score
+                                )}`}
+                              >
+                                {a.match_score ?? '—'}
+                              </span>
+                              <span className="text-[10px] uppercase tracking-wide text-slate-400 group-open:hidden">
+                                Show feedback
+                              </span>
+                              <span className="hidden text-[10px] uppercase tracking-wide text-slate-400 group-open:inline">
+                                Hide
+                              </span>
+                            </div>
+                          </summary>
+                          <div className="mt-3 rounded-md border border-slate-200 bg-white p-3">
+                            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-700">
+{a.interview_rejection_reason || a.screening_reason || 'No feedback available.'}
+                            </pre>
                           </div>
-                          <p className="mt-2 text-xs leading-relaxed text-slate-600">
-                            {a.interview_rejection_reason || a.screening_reason || 'No feedback available.'}
-                          </p>
-                        </div>
+                        </details>
                       ))
                     )}
                   </div>
@@ -784,7 +801,7 @@ const Dashboard = () => {
 
       {/* Email Preview Modal */}
       <Dialog open={!!emailPreview} onOpenChange={(o) => !o && setEmailPreview(null)}>
-        <DialogContent className="max-w-xl">
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Mail className="h-4 w-4 text-blue-600" />
@@ -794,7 +811,7 @@ const Dashboard = () => {
               To: {emailPreview?.applicant?.email}
             </DialogDescription>
           </DialogHeader>
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-inner">
             <div className="text-xs text-slate-500">
               <span className="font-semibold text-slate-700">Subject:</span>{' '}
               {emailPreview?.decision === 'Selected'
@@ -802,13 +819,9 @@ const Dashboard = () => {
                 : `Update on your application for ${JOB.title}`}
             </div>
             <Separator className="my-3" />
-            <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
-              {emailPreview?.message}
-            </p>
-            <Separator className="my-3" />
-            <p className="text-xs text-slate-500">
-              — The {JOB.company} Talent Team · Sent via FeedbackHire AI
-            </p>
+            <pre className="max-h-[55vh] overflow-y-auto whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-slate-800">
+{emailPreview?.message}
+            </pre>
           </div>
           <DialogFooter>
             <Button onClick={() => setEmailPreview(null)} className="bg-blue-600 hover:bg-blue-700">
