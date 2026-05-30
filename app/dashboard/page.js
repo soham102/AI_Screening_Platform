@@ -35,7 +35,8 @@ import {
   Filter,
   Loader2,
   ArrowLeft,
-  Brain
+  Brain,
+  RotateCcw
 } from 'lucide-react';
 
 const STATUS_STYLES = {
@@ -140,6 +141,40 @@ const Dashboard = () => {
       ),
     [applicants]
   );
+
+  // Reset all candidates back to a clean demo state
+  const [resetting, setResetting] = useState(false);
+  const resetDemo = async () => {
+    if (resetting) return;
+    const ok = window.confirm(
+      'Reset the demo? This will set every candidate back to Pending and clear all scores and feedback.'
+    );
+    if (!ok) return;
+    setResetting(true);
+    setScreenSummary(null);
+    try {
+      const { error } = await supabase
+        .from('applicants1')
+        .update({
+          status: 'Pending',
+          match_score: 0,
+          screening_reason: null,
+          interview_status: null,
+          interview_rejection_reason: null,
+          final_decision: null
+        })
+        .neq('id', -1); // matches all rows
+      if (error) throw error;
+      await fetchApplicants();
+      toast.success('Demo reset', {
+        description: 'All candidates are back to Pending. Click "Filter Candidates" to run AI screening.'
+      });
+    } catch (e) {
+      toast.error('Reset failed', { description: e.message });
+    } finally {
+      setResetting(false);
+    }
+  };
 
   // --- AI Screening flow ---
   const runScreening = async () => {
@@ -364,6 +399,20 @@ const Dashboard = () => {
                         className="h-9 w-64 pl-8"
                       />
                     </div>
+                    <Button
+                      onClick={resetDemo}
+                      disabled={screening || resetting}
+                      variant="outline"
+                      className="border-slate-300 text-slate-700 hover:bg-slate-100"
+                      title="Reset all candidates back to Pending for a fresh demo"
+                    >
+                      {resetting ? (
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="mr-2 h-4 w-4" />
+                      )}
+                      Reset Demo
+                    </Button>
                     <Button
                       onClick={runScreening}
                       disabled={screening || kpis.pending === 0}
