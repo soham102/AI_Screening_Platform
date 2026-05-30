@@ -1,104 +1,129 @@
-import { MongoClient } from 'mongodb'
-import { v4 as uuidv4 } from 'uuid'
-import { NextResponse } from 'next/server'
+import { NextResponse } from 'next/server';
+import OpenAI from 'openai';
+import {
+  JOB,
+  deterministicScreening,
+  templatedScreeningReason,
+  templatedInterviewRejection
+} from '@/lib/jobData';
 
-// MongoDB connection
-let client
-let db
+// Try multiple Emergent baseURL candidates so we don't fail silently.
+const EMERGENT_BASES = [
+  'https://integrations.emergentagent.com/llm/v1',
+  'https://integrations.emergentagent.com/v1'
+];
 
-async function connectToMongo() {
-  if (!client) {
-    client = new MongoClient(process.env.MONGO_URL)
-    await client.connect()
-    db = client.db(process.env.DB_NAME)
+async function callLLM(systemPrompt, userPrompt) {
+  const apiKey = process.env.EMERGENT_LLM_KEY;
+  if (!apiKey) throw new Error('No EMERGENT_LLM_KEY');
+  let lastErr = null;
+  for (const baseURL of EMERGENT_BASES) {
+    try {
+      const client = new OpenAI({ apiKey, baseURL });
+      const completion = await client.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.7,
+        max_tokens: 280
+      });
+      const text = completion?.choices?.[0]?.message?.content?.trim();
+      if (text) return text;
+    } catch (e) {
+      lastErr = e;
+    }
   }
-  return db
+  throw lastErr || new Error('LLM failed');
 }
 
-// Helper function to handle CORS
-function handleCORS(response) {
-  response.headers.set('Access-Control-Allow-Origin', process.env.CORS_ORIGINS || '*')
-  response.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-  response.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-  response.headers.set('Access-Control-Allow-Credentials', 'true')
-  return response
+function extractPath(request) {
+  const url = new URL(request.url);
+  const parts = url.pathname.split('/').filter(Boolean);
+  // expect ['api', ...rest]
+  return parts.slice(1).join('/');
 }
 
-// OPTIONS handler for CORS
-export async function OPTIONS() {
-  return handleCORS(new NextResponse(null, { status: 200 }))
+export async function GET(request) {
+  const path = extractPath(request);
+  if (path === 'health') {
+    return NextResponse.json({ ok: true, service: 'FeedbackHire AI' });
+  }
+  return NextResponse.json({ error: 'Not found' }, { status: 404 });
 }
 
-// Route handler function
-async function handleRoute(request, { params }) {
-  const { path = [] } = params
-  const route = `/${path.join('/')}`
-  const method = request.method
+export async function POST(request) {
+  const path = extractPath(request);
 
   try {
-    const db = await connectToMongo()
-
-    // Root endpoint - GET /api/root (since /api/ is not accessible with catch-all)
-    if (route === '/root' && method === 'GET') {
-      return handleCORS(NextResponse.json({ message: "Hello World" }))
-    }
-    // Root endpoint - GET /api/root (since /api/ is not accessible with catch-all)
-    if (route === '/' && method === 'GET') {
-      return handleCORS(NextResponse.json({ message: "Hello World" }))
-    }
-
-    // Status endpoints - POST /api/status
-    if (route === '/status' && method === 'POST') {
-      const body = await request.json()
-      
-      if (!body.client_name) {
-        return handleCORS(NextResponse.json(
-          { error: "client_name is required" }, 
-          { status: 400 }
-        ))
+    if (path === 'screen') {
+      // body: { applicant: {id, name, email, ...} }
+      const body = await request.json();
+      const applicant = body?.applicant;
+      if (!applicant) {
+        return NextResponse.json({ error: 'applicant required' }, { status: 400 });
       }
 
-      const statusObj = {
-        id: uuidv4(),
-        client_name: body.client_name,
-        timestamp: new Date()
+      const { score, missing, present } = deterministicScreening(applicant);
+      const status = score >= 75 ? 'Shortlisted' : 'Rejected';
+
+      // Generate personalized feedback via LLM, with templated fallback
+      let reason;
+      try {
+        const sys = `You are an empathetic recruiter at ${JOB.company} writing personalized screening feedback for the role: ${JOB.title}. Write 3-4 sentences, warm and professional, addressed to the candidate by first name. Do NOT use markdown, headings, or lists. Reference the specific skill gaps when rejecting, or the strengths when moving forward.`;
+        const userMsg =
+          status === 'Shortlisted'
+            ? `Candidate first name: ${(applicant.name || 'Candidate').split(' ')[0]}\nMatch score: ${score}/100\nDecision: SHORTLISTED for interview.\nPresent skills: ${present.join(', ') || 'all required'}\nMissing skills: ${missing.join(', ') || 'none'}\nWrite an encouraging note letting them know they have been moved to the interview round.`
+            : `Candidate first name: ${(applicant.name || 'Candidate').split(' ')[0]}\nMatch score: ${score}/100\nDecision: REJECTED at screening.\nMissing skills: ${missing.join(', ') || 'a few core areas'}\nWrite an empathetic rejection that names the missing skills as the reason and encourages them to apply again after strengthening these areas.`;
+        reason = await callLLM(sys, userMsg);
+      } catch (e) {
+        reason = templatedScreeningReason(applicant, score, missing, JOB.title);
       }
 
-      await db.collection('status_checks').insertOne(statusObj)
-      return handleCORS(NextResponse.json(statusObj))
+      return NextResponse.json({
+        match_score: score,
+        missing_skills: missing,
+        present_skills: present,
+        status,
+        screening_reason: reason
+      });
     }
 
-    // Status endpoints - GET /api/status
-    if (route === '/status' && method === 'GET') {
-      const statusChecks = await db.collection('status_checks')
-        .find({})
-        .limit(1000)
-        .toArray()
+    if (path === 'interview-feedback') {
+      // body: { applicant, reasons: [..], decision: 'Selected'|'Rejected' }
+      const body = await request.json();
+      const { applicant, reasons = [], decision } = body || {};
+      if (!applicant || !decision) {
+        return NextResponse.json({ error: 'applicant and decision required' }, { status: 400 });
+      }
 
-      // Remove MongoDB's _id field from response
-      const cleanedStatusChecks = statusChecks.map(({ _id, ...rest }) => rest)
-      
-      return handleCORS(NextResponse.json(cleanedStatusChecks))
+      const firstName = (applicant.name || 'Candidate').split(' ')[0];
+      let message;
+      try {
+        if (decision === 'Selected') {
+          const sys = `You are a hiring manager at ${JOB.company} writing a warm offer-stage email. Write 3-4 sentences. No markdown.`;
+          const user = `Candidate first name: ${firstName}\nRole: ${JOB.title}\nCongratulate them on being selected after the interview round and let them know that our team will be in touch shortly with the formal offer details.`;
+          message = await callLLM(sys, user);
+        } else {
+          const sys = `You are a thoughtful recruiter at ${JOB.company} writing a post-interview rejection. Write 3-4 sentences. Warm, specific, and constructive. No markdown.`;
+          const user = `Candidate first name: ${firstName}\nRole: ${JOB.title}\nAreas where the candidate did not meet the bar in the interview: ${reasons.join(', ') || 'several core areas'}\nReference those areas specifically and wish them well.`;
+          message = await callLLM(sys, user);
+        }
+      } catch (e) {
+        if (decision === 'Selected') {
+          message = `Hi ${firstName}, congratulations! We are delighted to move forward with your application for the ${JOB.title} position at ${JOB.company}. Our team will reach out shortly with the formal offer and next steps. We're truly excited about what you'll build with us.`;
+        } else {
+          message = templatedInterviewRejection(applicant, reasons, JOB.title);
+        }
+      }
+
+      return NextResponse.json({ message });
     }
 
-    // Route not found
-    return handleCORS(NextResponse.json(
-      { error: `Route ${route} not found` }, 
-      { status: 404 }
-    ))
-
-  } catch (error) {
-    console.error('API Error:', error)
-    return handleCORS(NextResponse.json(
-      { error: "Internal server error" }, 
-      { status: 500 }
-    ))
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  } catch (err) {
+    console.error('API error', err);
+    return NextResponse.json({ error: err.message || 'Internal error' }, { status: 500 });
   }
 }
-
-// Export all HTTP methods
-export const GET = handleRoute
-export const POST = handleRoute
-export const PUT = handleRoute
-export const DELETE = handleRoute
-export const PATCH = handleRoute
