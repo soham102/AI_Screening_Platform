@@ -14,22 +14,28 @@ const EMERGENT_BASES = [
   'https://integrations.emergentagent.com/v1'
 ];
 
-async function callLLM(systemPrompt, userPrompt, maxTokens = 320) {
+async function callLLM(systemPrompt, userPrompt, maxTokens = 240, timeoutMs = 7000) {
   const apiKey = process.env.EMERGENT_LLM_KEY;
   if (!apiKey) throw new Error('No EMERGENT_LLM_KEY');
   let lastErr = null;
   for (const baseURL of EMERGENT_BASES) {
     try {
-      const client = new OpenAI({ apiKey, baseURL });
-      const completion = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: 0.6,
-        max_tokens: maxTokens
-      });
+      const client = new OpenAI({ apiKey, baseURL, timeout: timeoutMs });
+      // Hard timeout via Promise.race so we never blow past the serverless limit.
+      const completion = await Promise.race([
+        client.chat.completions.create({
+          model: 'gpt-4o-mini',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+          ],
+          temperature: 0.5,
+          max_tokens: maxTokens
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('LLM timeout')), timeoutMs)
+        )
+      ]);
       const text = completion?.choices?.[0]?.message?.content?.trim();
       if (text) return text;
     } catch (e) {
@@ -68,7 +74,9 @@ export async function POST(request) {
 
       const { score, missing, present } = deterministicScreening(applicant);
       const status = score >= 75 ? 'Shortlisted' : 'Rejected';
-      const roadmap = status === 'Rejected' ? buildRoadmap(missing.slice(0, 4)) : [];
+      // top-3 missing skills for the LLM call (keeps it fast & fits in tokens),
+      // top-4 for the templated fallback
+      const roadmap = status === 'Rejected' ? buildRoadmap(missing.slice(0, 3)) : [];
 
       // Generate personalized feedback via LLM, with templated fallback
       let reason;
@@ -89,7 +97,7 @@ export async function POST(request) {
           userMsg = `Decision: REJECTED at screening.\nCandidate first name: ${(applicant.name || 'Candidate').split(' ')[0]}\nMatch score: ${score}/100\nMissing skills (in priority order): ${missing.join(', ') || 'a few core areas'}\n\nWrite a thoughtful rejection email with EXACTLY this structure (use blank lines between sections):\n\nLine 1: \"Hi <first name>,\"\n\nParagraph: Thank them for applying for the ${JOB.title} role at ${JOB.company}.\n\nParagraph: Explain that after a thorough review, we've decided not to move forward at this time. Acknowledge a real strength or two from their background, then name the specific missing skills (${missing.join(', ')}) as the reason.\n\nParagraph: Reassure them that a rejection should not be the end of the conversation. Tell them the section below is a personalized learning roadmap, and encourage them to re-apply after working on a few of these resources.\n\nThen include exactly this block (keep the heading line as-is, plain text, use bullet character \"•\"):\n\n📍 Your Personalized Learning Roadmap\n\n${roadmapText}\n\nFinal short paragraph: a warm, sincere wish for their job search.\n\nSign-off (use exactly):\nWarm regards,\nThe ${JOB.company} Talent Team\nSent via FeedbackHire AI\n\nDo NOT invent new courses or resources. Use ONLY the resources listed above. Do NOT use markdown asterisks or hash headings.`;
         }
 
-        reason = await callLLM(sys, userMsg, status === 'Rejected' ? 700 : 320);
+        reason = await callLLM(sys, userMsg, status === 'Rejected' ? 450 : 220, 7000);
       } catch (e) {
         reason = templatedScreeningReason(applicant, score, missing, JOB.title);
       }
@@ -137,7 +145,7 @@ export async function POST(request) {
         if (decision === 'Selected') {
           const sys = `You are a hiring manager at ${JOB.company} writing a warm offer-stage email. Plain text only (no markdown). End with:\n\nWarm regards,\nThe ${JOB.company} Talent Team\nSent via FeedbackHire AI`;
           const user = `Candidate first name: ${firstName}\nRole: ${JOB.title}\n\nWrite a 5-7 line congratulatory email that:\n1. Opens with \"Hi ${firstName},\"\n2. Congratulates them on being selected after the interview round.\n3. Mentions the team will be in touch within 1-2 business days with the formal written offer and start-date discussion.\n4. Expresses genuine excitement about working with them.\n5. Ends with the required sign-off.`;
-          message = await callLLM(sys, user, 320);
+          message = await callLLM(sys, user, 240, 7000);
         } else {
           const sys = `You are a thoughtful Head of Talent at ${JOB.company} writing a post-interview rejection email. Plain text only (no markdown asterisks, no hash headings). Always include line breaks between sections.`;
           const roadmapText = roadmap.length
@@ -146,7 +154,7 @@ export async function POST(request) {
                 .join('\n\n')
             : '';
           const user = `Candidate first name: ${firstName}\nRole: ${JOB.title}\nAreas where the candidate did not meet the bar in the interview: ${reasons.join(', ') || 'several core areas'}\n\nWrite an empathetic rejection email with EXACTLY this structure (use blank lines between sections):\n\nLine 1: \"Hi ${firstName},\"\n\nParagraph 1: Thank them for taking the time to interview for the ${JOB.title} role at ${JOB.company}.\n\nParagraph 2: Acknowledge a real strength they showed in the interview, then explain we've decided not to extend an offer this time. Name the specific gaps: ${reasons.join(', ')}.\n\nParagraph 3: Reassure them that this is not the end. Tell them the section below is a personalized roadmap to strengthen those areas, and you'd genuinely welcome a re-application.\n\n${roadmapText ? `Then include exactly this block (keep the heading line, plain text, bullet character \"•\"):\n\n📍 Your Personalized Learning Roadmap\n\n${roadmapText}\n\n` : ''}Final short paragraph: warm wish for their job search.\n\nSign-off (exact):\nWarm regards,\nThe ${JOB.company} Talent Team\nSent via FeedbackHire AI\n\nDo NOT invent resources. Use ONLY the resources listed above.`;
-          message = await callLLM(sys, user, 700);
+          message = await callLLM(sys, user, 450, 7000);
         }
       } catch (e) {
         if (decision === 'Selected') {

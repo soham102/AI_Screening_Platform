@@ -197,14 +197,34 @@ const Dashboard = () => {
       while (queue.length) {
         const applicant = queue.shift();
         if (!applicant) break;
+
+        // Per-candidate fetch with a 15s timeout + one retry on failure.
+        const fetchOnce = async () => {
+          const controller = new AbortController();
+          const t = setTimeout(() => controller.abort(), 15000);
+          try {
+            const r = await fetch('/api/screen', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ applicant }),
+              signal: controller.signal
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || 'Screening failed');
+            return d;
+          } finally {
+            clearTimeout(t);
+          }
+        };
+
+        let data;
         try {
-          const res = await fetch('/api/screen', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ applicant })
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Screening failed');
+          try {
+            data = await fetchOnce();
+          } catch (e1) {
+            console.warn('Screen retry for', applicant.name, e1?.message);
+            data = await fetchOnce();
+          }
 
           const update = {
             match_score: data.match_score,
@@ -231,7 +251,6 @@ const Dashboard = () => {
           );
         } catch (e) {
           console.error('Screen error for', applicant.name, e);
-          rejectedCount += 0; // count as not done
         } finally {
           setProgress((p) => ({
             done: p.done + 1,
